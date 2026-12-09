@@ -32,6 +32,13 @@ export interface Channel {
   disabled?: boolean;
   qingtingId?: string;
   radioCnId?: string;
+  ximalayaId?: string;
+  cnrId?: string;
+  aggregatorSourceId?: string;
+  platformCount?: number;
+  streamCount?: number;
+  primaryStreamUrl?: string;
+  allStreamUrls?: string[];
   sources: LiveSource[];
 }
 

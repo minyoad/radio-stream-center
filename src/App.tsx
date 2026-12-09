@@ -204,7 +204,9 @@ export const ChannelLogoBadge: React.FC<{
       src={logo}
       alt={name}
       referrerPolicy="no-referrer"
-      className={`${sizeClass} object-contain bg-slate-100 p-0.5 shadow-xs flex-shrink-0 transition ${disabled ? "grayscale-50 opacity-80" : ""} ${className}`}
+      loading="lazy"
+      decoding="async"
+      className={`${sizeClass} object-contain bg-slate-100 p-0.5 shadow-xs flex-shrink-0 transition-colors ${disabled ? "grayscale-50 opacity-80" : ""} ${className}`}
       onError={(e) => {
         e.currentTarget.onerror = null;
         setHasError(true);
@@ -212,6 +214,273 @@ export const ChannelLogoBadge: React.FC<{
     />
   );
 };
+
+/**
+ * 独立的虚拟滚动电台列表。
+ * 虚拟滚动会在每次滚动时为内部 state 更新，若与 App 主体同层会导致整个页面（8k+ 行 JSX）反复重渲染，
+ * 这是列表滚动卡顿的主因。此处抽离为独立组件，滚动仅驱动列表本身重渲染。
+ */
+interface ChannelListProps {
+  channels: Channel[];
+  tags: Tag[];
+  selectedChannelId?: string;
+  selectedChannelIds: string[];
+  resetToken: string;
+  onSelectChannel: (ch: Channel) => void;
+  onEditChannel: (ch: Channel) => void;
+  onToggleDisabled: (ch: Channel) => void;
+  onDeleteChannel: (id: string) => void;
+  onToggleCheck: (id: string, checked: boolean) => void;
+  onZoomLogo: (payload: { url: string; title: string; subtitle?: string }) => void;
+}
+
+const ChannelList: React.FC<ChannelListProps> = React.memo(({
+  channels,
+  tags,
+  selectedChannelId,
+  selectedChannelIds,
+  resetToken,
+  onSelectChannel,
+  onEditChannel,
+  onToggleDisabled,
+  onDeleteChannel,
+  onToggleCheck,
+  onZoomLogo
+}) => {
+  const parentRef = useRef<HTMLDivElement>(null);
+
+  // 标签名查表，避免每行多次 tags.find（O(n*m)）
+  const tagNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    tags.forEach(t => map.set(t.id, t.name));
+    return map;
+  }, [tags]);
+
+  const selectedIdSet = useMemo(() => new Set(selectedChannelIds), [selectedChannelIds]);
+
+  const virtualizer = useVirtualizer({
+    count: channels.length,
+    getScrollElement: () => parentRef.current,
+    estimateSize: () => 104,
+    overscan: 8
+  });
+
+  useEffect(() => {
+    if (parentRef.current) {
+      parentRef.current.scrollTop = 0;
+    }
+  }, [resetToken]);
+
+  return (
+    <div
+      ref={parentRef}
+      className="flex-1 overflow-y-auto min-h-[400px] overscroll-contain"
+      id="channel_list_container"
+    >
+      {channels.length === 0 ? (
+        <div className="flex flex-col items-center justify-center p-12 text-slate-300">
+          <Radio className="w-16 h-16 stroke-[1]" />
+          <p className="text-xs font-medium mt-3">未检索到适配该条件的电台频道</p>
+        </div>
+      ) : (
+        <div
+          style={{
+            height: `${virtualizer.getTotalSize()}px`,
+            width: "100%",
+            position: "relative"
+          }}
+        >
+          {virtualizer.getVirtualItems().map((virtualRow) => {
+            const ch = channels[virtualRow.index];
+            if (!ch) return null;
+            const isSelected = selectedChannelId === ch.id;
+            const isChecked = selectedIdSet.has(ch.id);
+            const activeCount = (ch.sources || []).filter(s => s.status === "active").length;
+            return (
+              <div
+                key={ch.id}
+                ref={virtualizer.measureElement}
+                data-index={virtualRow.index}
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  width: "100%",
+                  transform: `translateY(${virtualRow.start}px)`
+                }}
+                onClick={() => onSelectChannel(ch)}
+                onDoubleClick={() => onEditChannel(ch)}
+                className={`p-3.5 border-b border-slate-100 transition-colors flex items-center justify-between cursor-pointer ${
+                  isSelected
+                    ? "bg-blue-50/60 border-l-4 border-blue-600"
+                    : ch.disabled
+                      ? "bg-amber-50/25 hover:bg-amber-50/50"
+                      : "hover:bg-slate-50"
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                  <input
+                    type="checkbox"
+                    className="w-3.5 h-3.5 text-blue-600 border-slate-300 rounded focus:ring-blue-500 cursor-pointer flex-shrink-0"
+                    checked={isChecked}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                    }}
+                    onChange={(e) => {
+                      onToggleCheck(ch.id, e.target.checked);
+                    }}
+                  />
+                  <div
+                    className="relative group/logo flex-shrink-0 cursor-zoom-in"
+                    title="点击放大查看台标"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onZoomLogo({
+                        url: ch.logo || DEFAULT_FALLBACK_LOGO_SVG,
+                        title: ch.name,
+                        subtitle: [ch.frequency, (ch.tagIds || ch.groupIds || []).map(gId => tagNameMap.get(gId)).filter(Boolean).join(", ")].filter(Boolean).join(" · ")
+                      });
+                    }}
+                  >
+                    <ChannelLogoBadge
+                      logo={ch.logo}
+                      name={ch.name}
+                      sizeClass="w-8 h-8 rounded-lg"
+                      disabled={ch.disabled}
+                      className="group-hover/logo:ring-2 group-hover/logo:ring-blue-400"
+                    />
+                    <div className="absolute inset-0 bg-slate-900/40 opacity-0 group-hover/logo:opacity-100 transition-opacity rounded-lg flex items-center justify-center pointer-events-none">
+                      <ZoomIn className="w-3.5 h-3.5 text-white drop-shadow-xs" />
+                    </div>
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-bold text-slate-800 flex items-center gap-1.5 truncate">
+                      <span className={ch.disabled ? "text-slate-500 line-through decoration-slate-300" : ""}>{ch.name}</span>
+                      {ch.disabled && (
+                        <span className="text-[9px] font-bold bg-amber-100 text-amber-800 border border-amber-300 px-1.5 py-0.2 rounded flex items-center gap-0.5 shrink-0" title="该频道已停播（不再参与对外导出，仅留存记录）">
+                          <PowerOff className="w-2.5 h-2.5 text-amber-700" /> 已停播
+                        </span>
+                      )}
+                      {(ch.province || ch.city) && (
+                        <span className="text-[9px] font-bold bg-teal-50 text-teal-800 border border-teal-200/80 px-1.5 py-0.2 rounded flex items-center gap-0.5 shrink-0" title={`归属省市: ${[ch.province, ch.city].filter(Boolean).join(" ")}`}>
+                          <MapPin className="w-2.5 h-2.5 text-teal-600" />
+                          {[ch.province, ch.city].filter(Boolean).join("·")}
+                        </span>
+                      )}
+                    </p>
+                    {(ch.description || ch.province || ch.city || ch.frequency) && (
+                      <p className="text-[10px] text-slate-500 font-normal truncate mt-0.5">
+                        {[ch.frequency, ch.province, ch.city].filter(Boolean).join(" · ")}
+                        {ch.description && (ch.frequency || ch.province || ch.city ? " | " : "") + ch.description}
+                      </p>
+                    )}
+
+                    {/* Wrapping Tag Pills on Channel Card */}
+                    <div className="flex flex-wrap items-center gap-1 mt-1">
+                      {(ch.tagIds || ch.groupIds || []).map((gId) => {
+                        const tName = tagNameMap.get(gId);
+                        if (!tName) return null;
+                        return (
+                          <span key={gId} className="text-[9px] font-bold bg-blue-50 text-blue-700 px-1.5 py-0.2 rounded border border-blue-100/60 leading-tight">
+                            {tName}
+                          </span>
+                        );
+                      })}
+                      {(!ch.tagIds || ch.tagIds.length === 0) && (!ch.groupIds || ch.groupIds.length === 0) && (
+                        <span className="text-[9px] font-medium text-slate-400 bg-slate-50 px-1 rounded">未分类</span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                      <p className="text-[10px] text-slate-400 truncate">
+                        EPG ID: <span className="font-mono text-[9px] text-slate-500 font-bold bg-slate-100 px-1 py-0.5 rounded">{ch.epgId}</span>
+                      </p>
+                      {ch.qingtingId && (
+                        <span className="font-mono text-[9px] text-emerald-700 bg-emerald-50 px-1 py-0.5 rounded border border-emerald-100 font-bold" title="蜻蜓FM电台ID">
+                          QTFM: {ch.qingtingId}
+                        </span>
+                      )}
+                      {ch.radioCnId && (
+                        <span className="font-mono text-[9px] text-indigo-700 bg-indigo-50 px-1 py-0.5 rounded border border-indigo-100 font-bold" title="Radio CN (云听) 电台ID">
+                          RadioCN: {ch.radioCnId}
+                        </span>
+                      )}
+                      {ch.ximalayaId && (
+                        <span className="font-mono text-[9px] text-orange-700 bg-orange-50 px-1 py-0.5 rounded border border-orange-100 font-bold" title="喜马拉雅 电台ID">
+                          喜马: {ch.ximalayaId}
+                        </span>
+                      )}
+                      {ch.cnrId && (
+                        <span className="font-mono text-[9px] text-rose-700 bg-rose-50 px-1 py-0.5 rounded border border-rose-100 font-bold" title="央广网 电台ID">
+                          央广: {ch.cnrId}
+                        </span>
+                      )}
+                      {ch.aggregatorSourceId && (
+                        <span className="font-mono text-[9px] text-slate-600 bg-slate-100 px-1 py-0.5 rounded border border-slate-200 font-bold" title="聚合源 电台ID">
+                          聚合: {ch.aggregatorSourceId}
+                        </span>
+                      )}
+                      {!!ch.platformCount && (
+                        <span className="font-mono text-[9px] text-teal-700 bg-teal-50 px-1 py-0.5 rounded border border-teal-100 font-bold" title="已绑定平台数量">
+                          共 {ch.platformCount} 平台
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 flex-shrink-0 ml-2">
+                  {/* Count pill badge */}
+                  <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${ch.disabled ? "bg-amber-100/70 text-amber-800" : "bg-slate-100 text-slate-600"}`}>
+                    {activeCount} / {(ch.sources || []).length} <span className="hidden sm:inline">条有效</span>
+                  </span>
+
+                  {/* Small Quick Action Panel */}
+                  <div className="flex gap-1">
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleDisabled(ch);
+                      }}
+                      className={`p-1 rounded transition-colors cursor-pointer ${
+                        ch.disabled
+                          ? "text-amber-600 hover:bg-amber-100"
+                          : "text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+                      }`}
+                      title={ch.disabled ? "当前为「已停播」，点击恢复播送（恢复导出）" : "当前为「正常播送」，点击标记为已停播（不再导出，仅留存记录）"}
+                    >
+                      {ch.disabled ? <PowerOff className="w-3.5 h-3.5" /> : <Power className="w-3.5 h-3.5" />}
+                    </button>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onEditChannel(ch);
+                      }}
+                      className="p-1 hover:bg-slate-100 text-slate-500 hover:text-slate-800 rounded transition-colors cursor-pointer"
+                      title="编辑频道"
+                    >
+                      <Edit2 className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteChannel(ch.id);
+                      }}
+                      className="p-1 hover:bg-slate-100 text-red-500 hover:text-red-700 rounded transition-colors cursor-pointer"
+                      title="删除频道"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+});
 
 export default function App() {
   const [channels, setChannels] = useState<Channel[]>([]);
@@ -398,7 +667,10 @@ export default function App() {
     gain: 1,
     disabled: false,
     qingtingId: "",
-    radioCnId: ""
+    radioCnId: "",
+    ximalayaId: "",
+    cnrId: "",
+    aggregatorSourceId: ""
   });
 
   const [isSourceModalOpen, setIsSourceModalOpen] = useState(false);
@@ -1307,7 +1579,10 @@ export default function App() {
         gain: channelForm.gain,
         disabled: Boolean(channelForm.disabled),
         qingtingId: channelForm.qingtingId,
-        radioCnId: channelForm.radioCnId
+        radioCnId: channelForm.radioCnId,
+        ximalayaId: channelForm.ximalayaId,
+        cnrId: channelForm.cnrId,
+        aggregatorSourceId: channelForm.aggregatorSourceId
       };
 
       const res = await fetch(endpoint, {
@@ -2142,7 +2417,10 @@ export default function App() {
       gain: 1,
       disabled: false,
       qingtingId: "",
-      radioCnId: ""
+      radioCnId: "",
+      ximalayaId: "",
+      cnrId: "",
+      aggregatorSourceId: ""
     });
     setIsChannelModalOpen(true);
   };
@@ -2168,7 +2446,10 @@ export default function App() {
       gain: ch.gain || 1,
       disabled: Boolean(ch.disabled),
       qingtingId: ch.qingtingId || "",
-      radioCnId: ch.radioCnId || ""
+      radioCnId: ch.radioCnId || "",
+      ximalayaId: ch.ximalayaId || "",
+      cnrId: ch.cnrId || "",
+      aggregatorSourceId: ch.aggregatorSourceId || ""
     });
     setIsChannelModalOpen(true);
   };
@@ -2590,6 +2871,10 @@ export default function App() {
         if (enriched.city && !newForm.city) newForm.city = enriched.city;
         if (enriched.category && !newForm.category) newForm.category = enriched.category;
         if (enriched.qingtingId && !newForm.qingtingId) newForm.qingtingId = enriched.qingtingId;
+        if (enriched.radioCnId && !newForm.radioCnId) newForm.radioCnId = enriched.radioCnId;
+        if (enriched.ximalayaId && !newForm.ximalayaId) newForm.ximalayaId = enriched.ximalayaId;
+        if (enriched.cnrId && !newForm.cnrId) newForm.cnrId = enriched.cnrId;
+        if (enriched.aggregatorSourceId && !newForm.aggregatorSourceId) newForm.aggregatorSourceId = enriched.aggregatorSourceId;
         
         if (enriched.suggestedCategories && Array.isArray(enriched.suggestedCategories)) {
           setAiCategorySuggestions(enriched.suggestedCategories);
@@ -2870,6 +3155,8 @@ export default function App() {
                             c.alias.some(a => a.toLowerCase().replace(/[-_.\s]+/g, "").includes(cleanQuery)) ||
                             (c.province && c.province.toLowerCase().replace(/[-_.\s]+/g, "").includes(cleanQuery)) ||
                             (c.city && c.city.toLowerCase().replace(/[-_.\s]+/g, "").includes(cleanQuery)) ||
+                            [c.qingtingId, c.radioCnId, c.ximalayaId, c.cnrId, c.aggregatorSourceId]
+                              .some(id => id && String(id).toLowerCase().replace(/[-_.\s]+/g, "").includes(cleanQuery)) ||
                             groupNames.some(gn => gn.toLowerCase().replace(/[-_.\s]+/g, "").includes(cleanQuery));
       
       const matchesCategory = selectedCategory === "all" || channelTags.some(gId => {
@@ -2916,20 +3203,8 @@ export default function App() {
     return list;
   }, [channels, searchQuery, selectedCategory, selectedProvinceFilter, channelStatusFilter, channelSortBy, tags]);
 
-  const channelListParentRef = useRef<HTMLDivElement>(null);
-
-  const channelVirtualizer = useVirtualizer({
-    count: filteredChannels.length,
-    getScrollElement: () => channelListParentRef.current,
-    estimateSize: () => 84,
-    overscan: 10,
-  });
-
-  useEffect(() => {
-    if (channelListParentRef.current) {
-      channelListParentRef.current.scrollTop = 0;
-    }
-  }, [searchQuery, selectedCategory, channelStatusFilter, channelSortBy]);
+  // 滚动复位令牌：筛选/排序变化时让列表回到顶部（虚拟滚动逻辑已抽离至 ChannelList 组件）
+  const channelListResetToken = `${searchQuery}|${selectedCategory}|${channelStatusFilter}|${channelSortBy}`;
 
   const getExportQueries = () => {
     const parts = [];
@@ -3947,203 +4222,23 @@ export default function App() {
                     )}
                   </div>
                   
-                  <div 
-                    ref={channelListParentRef}
-                    className="flex-1 overflow-y-auto min-h-[400px]"
-                    id="channel_list_container"
-                  >
-                    {filteredChannels.length === 0 ? (
-                      <div className="flex flex-col items-center justify-center p-12 text-slate-300">
-                        <Radio className="w-16 h-16 stroke-[1]" />
-                        <p className="text-xs font-medium mt-3">未检索到适配该条件的电台频道</p>
-                      </div>
-                    ) : (
-                      <div
-                        style={{
-                          height: `${channelVirtualizer.getTotalSize()}px`,
-                          width: "100%",
-                          position: "relative",
-                        }}
-                      >
-                        {channelVirtualizer.getVirtualItems().map((virtualRow) => {
-                          const ch = filteredChannels[virtualRow.index];
-                          if (!ch) return null;
-                          const isSelected = selectedChannel?.id === ch.id;
-                          const isChecked = selectedChannelIds.includes(ch.id);
-                          const activeCount = ch.sources.filter(s => s.status === "active").length;
-                          return (
-                            <div 
-                              key={ch.id}
-                              ref={channelVirtualizer.measureElement}
-                              data-index={virtualRow.index}
-                              style={{
-                                position: "absolute",
-                                top: 0,
-                                left: 0,
-                                width: "100%",
-                                transform: `translateY(${virtualRow.start}px)`,
-                              }}
-                              onClick={() => {
-                                setSelectedChannel(ch);
-                                setEpgGuide(null);
-                                setSelectedSourceIds([]);
-                              }}
-                              onDoubleClick={() => {
-                                openChannelEdit(ch);
-                              }}
-                              className={`p-3.5 border-b border-slate-100 transition flex items-center justify-between cursor-pointer ${
-                                isSelected 
-                                  ? "bg-blue-50/60 border-l-4 border-blue-600" 
-                                  : ch.disabled 
-                                    ? "bg-amber-50/25 hover:bg-amber-50/50" 
-                                    : "hover:bg-slate-55/40"
-                              }`}
-                            >
-                              <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                                <input
-                                  type="checkbox"
-                                  className="w-3.5 h-3.5 text-blue-600 border-slate-300 rounded focus:ring-blue-500 cursor-pointer flex-shrink-0"
-                                  checked={isChecked}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                  }}
-                                  onChange={(e) => {
-                                    if (e.target.checked) {
-                                      setSelectedChannelIds(prev => [...prev, ch.id]);
-                                    } else {
-                                      setSelectedChannelIds(prev => prev.filter(id => id !== ch.id));
-                                    }
-                                  }}
-                                />
-                                <div 
-                                  className="relative group/logo flex-shrink-0 cursor-zoom-in"
-                                  title="点击放大查看台标"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    openEnlargedLogo({
-                                      url: ch.logo || DEFAULT_FALLBACK_LOGO_SVG,
-                                      title: ch.name,
-                                      subtitle: [ch.frequency, (ch.tagIds || ch.groupIds || []).map(gId => tags.find(g => g.id === gId)?.name).filter(Boolean).join(", ")].filter(Boolean).join(" · ")
-                                    });
-                                  }}
-                                >
-                                  <ChannelLogoBadge 
-                                    logo={ch.logo} 
-                                    name={ch.name} 
-                                    sizeClass="w-8 h-8 rounded-lg" 
-                                    disabled={ch.disabled}
-                                    className="group-hover/logo:ring-2 group-hover/logo:ring-blue-400"
-                                  />
-                                  <div className="absolute inset-0 bg-slate-900/40 opacity-0 group-hover/logo:opacity-100 transition-opacity rounded-lg flex items-center justify-center pointer-events-none">
-                                    <ZoomIn className="w-3.5 h-3.5 text-white drop-shadow-xs" />
-                                  </div>
-                                </div>
-                                <div className="min-w-0 flex-1">
-                                  <p className="text-xs font-bold text-slate-800 flex items-center gap-1.5 truncate">
-                                    <span className={ch.disabled ? "text-slate-500 line-through decoration-slate-300" : ""}>{ch.name}</span>
-                                    {ch.disabled && (
-                                      <span className="text-[9px] font-bold bg-amber-100 text-amber-800 border border-amber-300 px-1.5 py-0.2 rounded flex items-center gap-0.5 shrink-0" title="该频道已停播（不再参与对外导出，仅留存记录）">
-                                        <PowerOff className="w-2.5 h-2.5 text-amber-700" /> 已停播
-                                      </span>
-                                    )}
-                                    {(ch.province || ch.city) && (
-                                      <span className="text-[9px] font-bold bg-teal-50 text-teal-800 border border-teal-200/80 px-1.5 py-0.2 rounded flex items-center gap-0.5 shrink-0" title={`归属省市: ${[ch.province, ch.city].filter(Boolean).join(" ")}`}>
-                                        <MapPin className="w-2.5 h-2.5 text-teal-600" />
-                                        {[ch.province, ch.city].filter(Boolean).join("·")}
-                                      </span>
-                                    )}
-                                  </p>
-                                  {(ch.description || ch.province || ch.city || ch.frequency) && (
-                                    <p className="text-[10px] text-slate-500 font-normal truncate mt-0.5">
-                                      {[ch.frequency, ch.province, ch.city].filter(Boolean).join(" · ")}
-                                      {ch.description && (ch.frequency || ch.province || ch.city ? " | " : "") + ch.description}
-                                    </p>
-                                  )}
-                                  
-                                  {/* Wrapping Tag Pills on Channel Card */}
-                                  <div className="flex flex-wrap items-center gap-1 mt-1">
-                                    {(ch.tagIds || ch.groupIds || []).map((gId) => {
-                                      const tName = tags.find(g => g.id === gId)?.name;
-                                      if (!tName) return null;
-                                      return (
-                                        <span key={gId} className="text-[9px] font-bold bg-blue-50 text-blue-700 px-1.5 py-0.2 rounded border border-blue-100/60 leading-tight">
-                                          {tName}
-                                        </span>
-                                      );
-                                    })}
-                                    {(!ch.tagIds || ch.tagIds.length === 0) && (!ch.groupIds || ch.groupIds.length === 0) && (
-                                      <span className="text-[9px] font-medium text-slate-400 bg-slate-50 px-1 rounded">未分类</span>
-                                    )}
-                                  </div>
-
-                                  <div className="flex items-center gap-1.5 mt-1 flex-wrap">
-                                    <p className="text-[10px] text-slate-400 truncate">
-                                      EPG ID: <span className="font-mono text-[9px] text-slate-500 font-bold bg-slate-100 px-1 py-0.5 rounded">{ch.epgId}</span>
-                                    </p>
-                                    {ch.qingtingId && (
-                                      <span className="font-mono text-[9px] text-emerald-700 bg-emerald-50 px-1 py-0.5 rounded border border-emerald-100 font-bold" title="蜻蜓FM电台ID">
-                                        QTFM: {ch.qingtingId}
-                                      </span>
-                                    )}
-                                    {ch.radioCnId && (
-                                      <span className="font-mono text-[9px] text-indigo-700 bg-indigo-50 px-1 py-0.5 rounded border border-indigo-100 font-bold" title="Radio CN (云听) 电台ID">
-                                        RadioCN: {ch.radioCnId}
-                                      </span>
-                                    )}
-                                  </div>
-                                </div>
-                              </div>
-                              
-                              <div className="flex items-center gap-2 flex-shrink-0 ml-2">
-                                {/* Count pill badge */}
-                                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${ch.disabled ? "bg-amber-100/70 text-amber-800" : "bg-slate-100 text-slate-600"}`}>
-                                  {activeCount} / {ch.sources.length} <span className="hidden sm:inline">条有效</span>
-                                </span>
-
-                                {/* Small Quick Action Panel */}
-                                <div className="flex gap-1">
-                                  <button 
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      handleToggleChannelDisabled(ch);
-                                    }}
-                                    className={`p-1 rounded transition cursor-pointer ${
-                                      ch.disabled 
-                                        ? "text-amber-600 hover:bg-amber-100" 
-                                        : "text-slate-400 hover:bg-slate-100 hover:text-slate-600"
-                                    }`}
-                                    title={ch.disabled ? "当前为「已停播」，点击恢复播送（恢复导出）" : "当前为「正常播送」，点击标记为已停播（不再导出，仅留存记录）"}
-                                  >
-                                    {ch.disabled ? <PowerOff className="w-3.5 h-3.5" /> : <Power className="w-3.5 h-3.5" />}
-                                  </button>
-                                  <button 
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      openChannelEdit(ch);
-                                    }}
-                                    className="p-1 hover:bg-slate-100 text-slate-500 hover:text-slate-800 rounded transition cursor-pointer"
-                                    title="编辑频道"
-                                  >
-                                    <Edit2 className="w-3.5 h-3.5" />
-                                  </button>
-                                  <button 
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      handleDeleteChannel(ch.id);
-                                    }}
-                                    className="p-1 hover:bg-slate-100 text-red-500 hover:text-red-700 rounded transition cursor-pointer"
-                                    title="删除频道"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                </div>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
+                  <ChannelList
+                    channels={filteredChannels}
+                    tags={tags}
+                    selectedChannelId={selectedChannel?.id}
+                    selectedChannelIds={selectedChannelIds}
+                    resetToken={channelListResetToken}
+                    onSelectChannel={(ch) => {
+                      setSelectedChannel(ch);
+                      setEpgGuide(null);
+                      setSelectedSourceIds([]);
+                    }}
+                    onEditChannel={openChannelEdit}
+                    onToggleDisabled={handleToggleChannelDisabled}
+                    onDeleteChannel={handleDeleteChannel}
+                    onToggleCheck={(id, checked) => setSelectedChannelIds(prev => checked ? [...prev, id] : prev.filter(x => x !== id))}
+                    onZoomLogo={openEnlargedLogo}
+                  />
                 </div>
 
                 {/* Right side playback playline items details view */}
@@ -6939,6 +7034,17 @@ export default function App() {
                         </span>
                         <span className="text-[10px] bg-slate-200/60 px-1.5 py-0.5 rounded font-mono font-bold">.json</span>
                       </button>
+
+                      <button
+                        onClick={(e) => downloadApiFile("/api/channels/export", `radio_stations_${new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14)}.csv`, e)}
+                        className="w-full bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200/80 font-bold py-2 px-3 rounded-xl transition text-xs flex items-center justify-between cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2">
+                          <Download className="w-3.5 h-3.5 text-emerald-600" />
+                          导出电台 CSV（含各平台 ID）
+                        </span>
+                        <span className="text-[10px] bg-emerald-200/60 px-1.5 py-0.5 rounded font-mono font-bold">.csv</span>
+                      </button>
                     </div>
                   </div>
 
@@ -7463,6 +7569,59 @@ export default function App() {
                     </p>
                   )}
                 </div>
+
+                {/* 多平台电台 ID：喜马拉雅 / 央广网 / 聚合源 */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div className="space-y-1.5 font-sans">
+                    <div className="flex justify-between items-center text-xs font-bold text-slate-700">
+                      <span>喜马拉雅 ID</span>
+                      <span className="text-[9px] bg-orange-50 text-orange-700 px-1.5 py-0.5 rounded font-mono font-bold border border-orange-200/60 shrink-0">喜马</span>
+                    </div>
+                    <input
+                      type="text"
+                      value={channelForm.ximalayaId || ""}
+                      onChange={(e)=>setChannelForm({...channelForm, ximalayaId: e.target.value})}
+                      placeholder="如: 2629"
+                      className="w-full text-xs p-2.5 border border-slate-200 rounded-xl focus:border-indigo-500 bg-slate-50 focus:outline-none font-mono placeholder-slate-400 text-slate-800"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5 font-sans">
+                    <div className="flex justify-between items-center text-xs font-bold text-slate-700">
+                      <span>央广网 ID</span>
+                      <span className="text-[9px] bg-rose-50 text-rose-700 px-1.5 py-0.5 rounded font-mono font-bold border border-rose-200/60 shrink-0">央广</span>
+                    </div>
+                    <input
+                      type="text"
+                      value={channelForm.cnrId || ""}
+                      onChange={(e)=>setChannelForm({...channelForm, cnrId: e.target.value})}
+                      placeholder="如: 1001"
+                      className="w-full text-xs p-2.5 border border-slate-200 rounded-xl focus:border-indigo-500 bg-slate-50 focus:outline-none font-mono placeholder-slate-400 text-slate-800"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5 font-sans">
+                    <div className="flex justify-between items-center text-xs font-bold text-slate-700">
+                      <span>聚合源 ID</span>
+                      <span className="text-[9px] bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded font-mono font-bold border border-slate-200/60 shrink-0">聚合</span>
+                    </div>
+                    <input
+                      type="text"
+                      value={channelForm.aggregatorSourceId || ""}
+                      onChange={(e)=>setChannelForm({...channelForm, aggregatorSourceId: e.target.value})}
+                      placeholder="如: agg_1024"
+                      className="w-full text-xs p-2.5 border border-slate-200 rounded-xl focus:border-indigo-500 bg-slate-50 focus:outline-none font-mono placeholder-slate-400 text-slate-800"
+                    />
+                  </div>
+                </div>
+
+                {editingChannel && (
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] text-slate-500 font-mono bg-slate-50 px-2.5 py-2 rounded-xl border border-slate-200/70">
+                    <span>平台数量：<strong className="text-slate-700">{[channelForm.qingtingId, channelForm.radioCnId, channelForm.ximalayaId, channelForm.cnrId, channelForm.aggregatorSourceId].filter(v => v && String(v).trim()).length}</strong></span>
+                    <span>直播流数量：<strong className="text-slate-700">{editingChannel.streamCount ?? editingChannel.sources?.length ?? 0}</strong></span>
+                    <span className="truncate max-w-full">主直播流：<strong className="text-slate-700">{editingChannel.primaryStreamUrl || "—"}</strong></span>
+                  </div>
+                )}
               </div>
 
               {/* Logo Section with Preset Library, Live Preview, and Candidate Gallery */}
@@ -8556,6 +8715,21 @@ export default function App() {
                               {ch.radioCnId && (
                                 <span className="bg-indigo-50 text-indigo-700 px-1.5 py-0.5 rounded font-mono font-bold">
                                   云听ID: {ch.radioCnId}
+                                </span>
+                              )}
+                              {ch.ximalayaId && (
+                                <span className="bg-orange-50 text-orange-700 px-1.5 py-0.5 rounded font-mono font-bold">
+                                  喜马ID: {ch.ximalayaId}
+                                </span>
+                              )}
+                              {ch.cnrId && (
+                                <span className="bg-rose-50 text-rose-700 px-1.5 py-0.5 rounded font-mono font-bold">
+                                  央广ID: {ch.cnrId}
+                                </span>
+                              )}
+                              {ch.aggregatorSourceId && (
+                                <span className="bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded font-mono font-bold">
+                                  聚合ID: {ch.aggregatorSourceId}
                                 </span>
                               )}
                               {(ch.province || ch.city) && (

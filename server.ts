@@ -52,7 +52,30 @@ interface Channel {
   disabled?: boolean;
   qingtingId?: string;
   radioCnId?: string;
+  ximalayaId?: string;
+  cnrId?: string;
+  aggregatorSourceId?: string;
+  platformCount?: number;
+  streamCount?: number;
+  primaryStreamUrl?: string;
+  allStreamUrls?: string[];
   sources: LiveSource[];
+}
+
+// 统一重算频道派生字段（平台数量 / 直播流数量 / 主直播流地址 / 全部直播流地址），
+// 保证与平台 ID 及 sources 完全一致，避免写库时出现两套口径。
+function refreshChannelDerivedFields(ch: Channel): Channel {
+  const urls = Array.from(new Set(
+    (ch.sources || [])
+      .map((s) => (s?.url || "").trim())
+      .filter(Boolean)
+  ));
+  ch.platformCount = [ch.qingtingId, ch.radioCnId, ch.ximalayaId, ch.cnrId, ch.aggregatorSourceId]
+    .filter((v) => !!(v && String(v).trim())).length;
+  ch.streamCount = urls.length;
+  ch.primaryStreamUrl = urls[0] || "";
+  ch.allStreamUrls = urls;
+  return ch;
 }
 
 interface SyncConfig {
@@ -189,7 +212,15 @@ function initSqlite() {
       frequency TEXT,
       gain REAL DEFAULT 1,
       disabled INTEGER DEFAULT 0,
-      qingtingId TEXT
+      qingtingId TEXT,
+      radioCnId TEXT,
+      ximalayaId TEXT,
+      cnrId TEXT,
+      aggregatorSourceId TEXT,
+      platformCount INTEGER DEFAULT 0,
+      streamCount INTEGER DEFAULT 0,
+      primaryStreamUrl TEXT,
+      allStreamUrls TEXT
     );
     CREATE TABLE IF NOT EXISTS qtfm_epg_cache (
       qingtingId TEXT PRIMARY KEY,
@@ -311,7 +342,17 @@ function initSqlite() {
     { name: 'category', def: 'TEXT' },
     { name: 'frequency', def: 'TEXT' },
     { name: 'gain', def: 'REAL DEFAULT 1' },
-    { name: 'disabled', def: 'INTEGER DEFAULT 0' }
+    { name: 'disabled', def: 'INTEGER DEFAULT 0' },
+    // 平台 ID（对齐 radio_stations CSV 结构：蜻蜓FM / 云听 / 喜马拉雅 / 央广网 / 聚合源）
+    { name: 'radioCnId', def: 'TEXT' },
+    { name: 'ximalayaId', def: 'TEXT' },
+    { name: 'cnrId', def: 'TEXT' },
+    { name: 'aggregatorSourceId', def: 'TEXT' },
+    // 派生字段（直播流与平台统计，写库前统一重算）
+    { name: 'platformCount', def: 'INTEGER DEFAULT 0' },
+    { name: 'streamCount', def: 'INTEGER DEFAULT 0' },
+    { name: 'primaryStreamUrl', def: 'TEXT' },
+    { name: 'allStreamUrls', def: 'TEXT' }
   ];
   for (const col of newCols) {
     try {
@@ -1280,7 +1321,17 @@ function loadData() {
           alias = JSON.parse(ch.alias || "[]");
         } catch {}
 
-        return {
+        let allStreamUrls: string[] = [];
+        try {
+          const parsedUrls = JSON.parse(ch.allStreamUrls || "[]");
+          allStreamUrls = Array.isArray(parsedUrls) ? parsedUrls : [];
+        } catch {
+          allStreamUrls = typeof ch.allStreamUrls === "string" && ch.allStreamUrls.trim()
+            ? ch.allStreamUrls.split(/[|,;\n]+/).map((s: string) => s.trim()).filter(Boolean)
+            : [];
+        }
+
+        return refreshChannelDerivedFields({
           id: ch.id,
           name: ch.name,
           logo: ch.logo || "",
@@ -1297,8 +1348,15 @@ function loadData() {
           disabled: Boolean(ch.disabled),
           qingtingId: ch.qingtingId || "",
           radioCnId: ch.radioCnId || "",
+          ximalayaId: ch.ximalayaId || "",
+          cnrId: ch.cnrId || "",
+          aggregatorSourceId: ch.aggregatorSourceId || "",
+          platformCount: ch.platformCount || 0,
+          streamCount: ch.streamCount || 0,
+          primaryStreamUrl: ch.primaryStreamUrl || "",
+          allStreamUrls,
           sources: sourceMap.get(ch.id) || []
-        };
+        });
       });
 
       // Auto-sanitize trailing commas, extra punctuation & auto-link qingtingId / radioCnId
@@ -1582,13 +1640,14 @@ function saveData() {
       db.exec("DELETE FROM channels");
       db.exec("DELETE FROM sources");
 
-      const insertChannel = db.prepare("INSERT INTO channels (id, name, logo, tagIds, alias, epgId, description, province, city, category, frequency, gain, disabled, qingtingId, radioCnId) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+      const insertChannel = db.prepare("INSERT INTO channels (id, name, logo, tagIds, alias, epgId, description, province, city, category, frequency, gain, disabled, qingtingId, radioCnId, ximalayaId, cnrId, aggregatorSourceId, platformCount, streamCount, primaryStreamUrl, allStreamUrls) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
       const insertSource = db.prepare(`
         INSERT INTO sources (id, channelId, url, status, latency, lastChecked)
         VALUES (?, ?, ?, ?, ?, ?)
       `);
 
       for (const ch of channels) {
+        refreshChannelDerivedFields(ch);
         insertChannel.run(
           ch.id,
           ch.name,
@@ -1604,7 +1663,14 @@ function saveData() {
           ch.gain || 1,
           ch.disabled ? 1 : 0,
           ch.qingtingId || "",
-          ch.radioCnId || ""
+          ch.radioCnId || "",
+          ch.ximalayaId || "",
+          ch.cnrId || "",
+          ch.aggregatorSourceId || "",
+          ch.platformCount || 0,
+          ch.streamCount || 0,
+          ch.primaryStreamUrl || "",
+          JSON.stringify(ch.allStreamUrls || [])
         );
 
         if (ch.sources && ch.sources.length > 0) {
@@ -3467,6 +3533,15 @@ async function startServer() {
           frequency: ch.frequency || "",
           gain: ch.gain || 1,
           disabled: Boolean(ch.disabled),
+          qingtingId: ch.qingtingId || "",
+          radioCnId: ch.radioCnId || "",
+          ximalayaId: ch.ximalayaId || "",
+          cnrId: ch.cnrId || "",
+          aggregatorSourceId: ch.aggregatorSourceId || "",
+          platformCount: ch.platformCount || 0,
+          streamCount: ch.streamCount || 0,
+          primaryStreamUrl: ch.primaryStreamUrl || "",
+          allStreamUrls: ch.allStreamUrls || [],
           sourcesCount: ch.sources ? ch.sources.length : 0
         };
       });
@@ -3886,6 +3961,10 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
         ].filter(Boolean))),
         epgId: aiResult?.epgId || currentData?.epgId || generateDefaultEpgId(name),
         qingtingId: qtfmMatch?.id || currentData?.qingtingId || "",
+        radioCnId: findRadioCnStation(name)?.id || currentData?.radioCnId || "",
+        ximalayaId: aiResult?.ximalayaId || currentData?.ximalayaId || "",
+        cnrId: aiResult?.cnrId || currentData?.cnrId || "",
+        aggregatorSourceId: currentData?.aggregatorSourceId || "",
         source: aiResult ? (qtfmMatch ? "AI + 本地电台库" : "AI 智能解析") : (qtfmMatch ? "本地电台知识库" : "智能推导"),
         warning: !aiResult && aiErrorMsg ? `AI 接口提示: ${aiErrorMsg}，已使用内置数据库推导` : undefined
       };
@@ -4084,6 +4163,19 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
         const qtfmMatch = findQtfmStation(ch.name);
         let changed = false;
 
+        // 补全缺失的平台 ID（本地电台库）
+        if (!ch.qingtingId && qtfmMatch?.id) {
+          ch.qingtingId = qtfmMatch.id;
+          changed = true;
+        }
+        if (!ch.radioCnId) {
+          const rcnMatch = findRadioCnStation(ch.name);
+          if (rcnMatch?.id) {
+            ch.radioCnId = rcnMatch.id;
+            changed = true;
+          }
+        }
+
         // Fill missing logo from preset knowledge base or QTFM
         if (fields.includes("logo") && (!ch.logo || ch.logo.includes("unsplash") || ch.logo.includes("gtimg"))) {
           const presetMatch = findBestPresetLogo(ch.name);
@@ -4128,8 +4220,58 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
     }
   });
 
+  // 导出频道为 CSV（列结构与 radio_stations_*.csv 保持一致）
+  app.get("/api/channels/export", (req, res) => {
+    try {
+      const headers = [
+        "标准电台ID", "电台名称", "省份", "城市", "分类", "频率", "图标", "介绍",
+        "蜻蜓FM_ID", "云听_ID", "喜马拉雅_ID", "央广网_ID", "聚合源ID",
+        "平台数量", "直播流数量", "主直播流地址", "全部直播流地址", "别名"
+      ];
+      const escapeCell = (value: any) => {
+        const text = value === undefined || value === null ? "" : String(value);
+        return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+      };
+
+      const lines: string[] = [headers.join(",")];
+      for (const ch of channels) {
+        refreshChannelDerivedFields(ch);
+        lines.push([
+          ch.id,
+          ch.name,
+          ch.province || "",
+          ch.city || "",
+          ch.category || "",
+          ch.frequency || "",
+          ch.logo || "",
+          ch.description || "",
+          ch.qingtingId || "",
+          ch.radioCnId || "",
+          ch.ximalayaId || "",
+          ch.cnrId || "",
+          ch.aggregatorSourceId || "",
+          ch.platformCount || 0,
+          ch.streamCount || 0,
+          ch.primaryStreamUrl || "",
+          (ch.allStreamUrls || []).join(" | "),
+          (ch.alias || []).join(" | ")
+        ].map(escapeCell).join(","));
+      }
+
+      const now = new Date();
+      const pad = (n: number) => String(n).padStart(2, "0");
+      const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+      const csvContent = "\uFEFF" + lines.join("\r\n");
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="radio_stations_${stamp}.csv"`);
+      res.send(csvContent);
+    } catch (err: any) {
+      res.status(500).json({ error: "导出频道 CSV 失败: " + (err.message || err) });
+    }
+  });
+
   app.post("/api/channels", (req, res) => {
-    const { name, groupIds, category, logo, alias, epgId, description, province, city, frequency, gain, disabled, qingtingId } = req.body;
+    const { name, groupIds, category, logo, alias, epgId, description, province, city, frequency, gain, disabled, qingtingId, radioCnId, ximalayaId, cnrId, aggregatorSourceId } = req.body;
     const cleanName = cleanChannelName(name);
     if (!cleanName) {
       return res.status(400).json({ error: "频道名称为必填项" });
@@ -4165,7 +4307,7 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
 
     const resolvedQingtingId = qingtingId || findQtfmStation(cleanName)?.id || "";
 
-    const newChannel: Channel = {
+    const newChannel: Channel = refreshChannelDerivedFields({
       id: "ch_" + Math.random().toString(36).substring(2, 10),
       name: cleanName,
       tagIds: resolvedGroupIds,
@@ -4181,8 +4323,12 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
       gain: gain !== undefined ? Number(gain) : 1,
       disabled: Boolean(disabled),
       qingtingId: resolvedQingtingId,
+      radioCnId: radioCnId || findRadioCnStation(cleanName)?.id || "",
+      ximalayaId: ximalayaId || "",
+      cnrId: cnrId || "",
+      aggregatorSourceId: aggregatorSourceId || "",
       sources: []
-    };
+    });
 
     channels.push(newChannel);
     saveData();
@@ -4191,7 +4337,7 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
 
   app.put("/api/channels/:id", (req, res) => {
     const { id } = req.params;
-    const { name, groupIds, category, logo, alias, epgId, description, province, city, frequency, gain, disabled, qingtingId } = req.body;
+    const { name, groupIds, category, logo, alias, epgId, description, province, city, frequency, gain, disabled, qingtingId, radioCnId, ximalayaId, cnrId, aggregatorSourceId } = req.body;
 
     const channel = channels.find((c) => c.id === id);
     if (!channel) {
@@ -4237,6 +4383,16 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
     } else if (!channel.qingtingId) {
       channel.qingtingId = findQtfmStation(channel.name)?.id || "";
     }
+    if (radioCnId !== undefined) {
+      channel.radioCnId = radioCnId;
+    } else if (!channel.radioCnId) {
+      channel.radioCnId = findRadioCnStation(channel.name)?.id || "";
+    }
+    if (ximalayaId !== undefined) channel.ximalayaId = ximalayaId;
+    if (cnrId !== undefined) channel.cnrId = cnrId;
+    if (aggregatorSourceId !== undefined) channel.aggregatorSourceId = aggregatorSourceId;
+
+    refreshChannelDerivedFields(channel);
 
     saveData();
     res.json(channel);
@@ -4332,6 +4488,10 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
         if (ch.logo && !isInvalidLogo(ch.logo)) score += 5;
         if (ch.epgId && ch.epgId.trim().length > 0 && !/^\d+$/.test(ch.epgId)) score += 3;
         if (ch.qingtingId && ch.qingtingId.trim().length > 0) score += 3;
+        if (ch.radioCnId && ch.radioCnId.trim().length > 0) score += 3;
+        if (ch.ximalayaId && ch.ximalayaId.trim().length > 0) score += 3;
+        if (ch.cnrId && ch.cnrId.trim().length > 0) score += 3;
+        if (ch.aggregatorSourceId && ch.aggregatorSourceId.trim().length > 0) score += 1;
         if (ch.description && ch.description.trim().length > 0) score += 2;
         if (ch.tagIds && ch.tagIds.length > 0) score += ch.tagIds.length;
         if (ch.sources && ch.sources.length > 0) score += ch.sources.length * 2;
@@ -4424,6 +4584,17 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
       const validOtherRadioCn = otherChannels.find(c => c.radioCnId && c.radioCnId.trim());
       if (validOtherRadioCn) {
         baseChannel.radioCnId = validOtherRadioCn.radioCnId.trim();
+      }
+    }
+
+    // 喜马拉雅 / 央广网 / 聚合源 ID: 仅在基础电台为空时合入
+    const platformIdFields: Array<"ximalayaId" | "cnrId" | "aggregatorSourceId"> = ["ximalayaId", "cnrId", "aggregatorSourceId"];
+    for (const field of platformIdFields) {
+      if (!baseChannel[field] || !String(baseChannel[field]).trim()) {
+        const matchedOther = otherChannels.find(c => c[field] && String(c[field]).trim());
+        if (matchedOther) {
+          baseChannel[field] = String(matchedOther[field]).trim();
+        }
       }
     }
 
@@ -4776,6 +4947,9 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
           const name = item.name || item.名称 || item.channel || item.Title || item.电台名称 || item.频道名称 || item.广播名称 || item.channel_name || "未知频道";
           const qtfmIdFromItem = item.qingtingId || item.qingting_id || (!isRadioCnFile ? (item.电台ID || item.电台id || item.radioId || item.stationId) : "");
           const rcnIdFromItem = item.radioCnId || item.radio_cn_id || item.broadcast_id || item.channel_id || (isRadioCnFile ? (item.电台ID || item.频道ID || item.id) : "");
+          const ximalayaIdFromItem = item.ximalayaId || item.ximalaya_id || item.喜马拉雅_ID || item.喜马拉雅ID || "";
+          const cnrIdFromItem = item.cnrId || item.cnr_id || item.央广网_ID || item.央广网ID || "";
+          const aggregatorIdFromItem = item.aggregatorSourceId || item.aggregator_source_id || item.聚合源ID || "";
           
           const candidateUrls = extractStreamUrlsWithRegex(item, isQingtingFile, isRadioCnFile);
           let url = candidateUrls[0] || "";
@@ -4830,6 +5004,9 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
             (c) =>
               (rcnIdFromItem && c.radioCnId && c.radioCnId === rcnIdFromItem) ||
               (qtfmIdFromItem && c.qingtingId && c.qingtingId === qtfmIdFromItem) ||
+              (ximalayaIdFromItem && c.ximalayaId && c.ximalayaId === ximalayaIdFromItem) ||
+              (cnrIdFromItem && c.cnrId && c.cnrId === cnrIdFromItem) ||
+              (aggregatorIdFromItem && c.aggregatorSourceId && c.aggregatorSourceId === aggregatorIdFromItem) ||
               normalizeChannelName(c.name) === normalizeChannelName(lookupName) ||
               cleanChannelName(c.name) === cleanChannelName(lookupName) ||
               c.alias.some((a) => normalizeChannelName(a) === normalizeChannelName(lookupName)) ||
@@ -4838,6 +5015,9 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
 
           const qingtingIdVal = (isQingtingFile || qtfmIdFromItem) ? String(qtfmIdFromItem || "").trim() : "";
           const radioCnIdVal = rcnIdFromItem ? String(rcnIdFromItem).trim() : "";
+          const ximalayaIdVal = ximalayaIdFromItem ? String(ximalayaIdFromItem).trim() : "";
+          const cnrIdVal = cnrIdFromItem ? String(cnrIdFromItem).trim() : "";
+          const aggregatorIdVal = aggregatorIdFromItem ? String(aggregatorIdFromItem).trim() : "";
 
           if (!channel) {
             if (!autoCreateChannel) continue;
@@ -4853,6 +5033,9 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
               epgId: epgId,
               qingtingId: qingtingIdVal,
               radioCnId: radioCnIdVal,
+              ximalayaId: ximalayaIdVal,
+              cnrId: cnrIdVal,
+              aggregatorSourceId: aggregatorIdVal,
               description: description,
               province: province,
               city: city,
@@ -4861,9 +5044,10 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
               sources: [],
             };
             channels.push(channel);
-            
-            db.prepare(`INSERT INTO channels (id, name, logo, tagIds, alias, epgId, description, province, city, frequency, gain, qingtingId, radioCnId) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-              .run(channel.id, channel.name, channel.logo, JSON.stringify(channel.tagIds), JSON.stringify(channel.alias), channel.epgId, description, province, city, frequency, gain, channel.qingtingId || "", channel.radioCnId || "");
+
+            refreshChannelDerivedFields(channel);
+            db.prepare(`INSERT INTO channels (id, name, logo, tagIds, alias, epgId, description, province, city, category, frequency, gain, qingtingId, radioCnId, ximalayaId, cnrId, aggregatorSourceId, platformCount, streamCount, primaryStreamUrl, allStreamUrls) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+              .run(channel.id, channel.name, channel.logo, JSON.stringify(channel.tagIds), JSON.stringify(channel.alias), channel.epgId, description, province, city, categoryRaw, frequency, gain, channel.qingtingId || "", channel.radioCnId || "", channel.ximalayaId || "", channel.cnrId || "", channel.aggregatorSourceId || "", channel.platformCount || 0, channel.streamCount || 0, channel.primaryStreamUrl || "", JSON.stringify(channel.allStreamUrls || []));
             
             importedChannelsCount++;
           } else {
@@ -4876,6 +5060,21 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
             if (!channel.radioCnId && radioCnIdVal) {
               channel.radioCnId = radioCnIdVal;
               db.prepare("UPDATE channels SET radioCnId = ? WHERE id = ?").run(radioCnIdVal, channel.id);
+              updated = true;
+            }
+            if (!channel.ximalayaId && ximalayaIdVal) {
+              channel.ximalayaId = ximalayaIdVal;
+              db.prepare("UPDATE channels SET ximalayaId = ? WHERE id = ?").run(ximalayaIdVal, channel.id);
+              updated = true;
+            }
+            if (!channel.cnrId && cnrIdVal) {
+              channel.cnrId = cnrIdVal;
+              db.prepare("UPDATE channels SET cnrId = ? WHERE id = ?").run(cnrIdVal, channel.id);
+              updated = true;
+            }
+            if (!channel.aggregatorSourceId && aggregatorIdVal) {
+              channel.aggregatorSourceId = aggregatorIdVal;
+              db.prepare("UPDATE channels SET aggregatorSourceId = ? WHERE id = ?").run(aggregatorIdVal, channel.id);
               updated = true;
             }
             if (!channel.province && province) { channel.province = province; updated = true; }
@@ -4907,6 +5106,11 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
               importedSourcesCount++;
             }
           }
+
+          // 重算并持久化派生字段（平台数量 / 直播流数量 / 主流地址 / 全部流地址）
+          refreshChannelDerivedFields(channel);
+          db.prepare("UPDATE channels SET platformCount = ?, streamCount = ?, primaryStreamUrl = ?, allStreamUrls = ? WHERE id = ?")
+            .run(channel.platformCount || 0, channel.streamCount || 0, channel.primaryStreamUrl || "", JSON.stringify(channel.allStreamUrls || []), channel.id);
         }
       });
 
@@ -4947,7 +5151,12 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
         (filename && String(filename).trim().toLowerCase().includes("radio_cn"))
       );
 
-      const getChannelByName = (name: string, rcnId?: string, qId?: string) => {
+      const getChannelByName = (
+        name: string,
+        rcnId?: string,
+        qId?: string,
+        extraIds?: { ximalayaId?: string; cnrId?: string; aggregatorSourceId?: string }
+      ) => {
         if (rcnId) {
           const byRcn = channels.find(c => c.radioCnId && c.radioCnId === rcnId);
           if (byRcn) return byRcn;
@@ -4955,6 +5164,18 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
         if (qId) {
           const byQtfm = channels.find(c => c.qingtingId && c.qingtingId === qId);
           if (byQtfm) return byQtfm;
+        }
+        if (extraIds?.ximalayaId) {
+          const byXimalaya = channels.find(c => c.ximalayaId && c.ximalayaId === extraIds.ximalayaId);
+          if (byXimalaya) return byXimalaya;
+        }
+        if (extraIds?.cnrId) {
+          const byCnr = channels.find(c => c.cnrId && c.cnrId === extraIds.cnrId);
+          if (byCnr) return byCnr;
+        }
+        if (extraIds?.aggregatorSourceId) {
+          const byAggregator = channels.find(c => c.aggregatorSourceId && c.aggregatorSourceId === extraIds.aggregatorSourceId);
+          if (byAggregator) return byAggregator;
         }
         return channels.find(
           (c) =>
@@ -4975,8 +5196,15 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
              
              const qtfmIdFromItem = item.qingtingId || item.qingting_id || item.电台ID || item.电台id || item.radioId || item.stationId;
              const rcnIdFromItem = item.radioCnId || item.radio_cn_id || item.broadcast_id || item.channel_id;
+             const ximalayaIdFromItem = item.ximalayaId || item.ximalaya_id || item.喜马拉雅_ID || item.喜马拉雅ID;
+             const cnrIdFromItem = item.cnrId || item.cnr_id || item.央广网_ID || item.央广网ID;
+             const aggregatorIdFromItem = item.aggregatorSourceId || item.aggregator_source_id || item.聚合源ID;
 
-             let ch = getChannelByName(name, rcnIdFromItem, qtfmIdFromItem);
+             let ch = getChannelByName(name, rcnIdFromItem, qtfmIdFromItem, {
+               ximalayaId: ximalayaIdFromItem ? String(ximalayaIdFromItem).trim() : "",
+               cnrId: cnrIdFromItem ? String(cnrIdFromItem).trim() : "",
+               aggregatorSourceId: aggregatorIdFromItem ? String(aggregatorIdFromItem).trim() : ""
+             });
              if (!ch) {
                 if (!autoCreateChannel) return;
                 ch = {
@@ -4989,6 +5217,9 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
                    epgId: item.epgId || "",
                    qingtingId: qtfmIdFromItem ? String(qtfmIdFromItem).trim() : "",
                    radioCnId: rcnIdFromItem ? String(rcnIdFromItem).trim() : "",
+                   ximalayaId: ximalayaIdFromItem ? String(ximalayaIdFromItem).trim() : "",
+                   cnrId: cnrIdFromItem ? String(cnrIdFromItem).trim() : "",
+                   aggregatorSourceId: aggregatorIdFromItem ? String(aggregatorIdFromItem).trim() : "",
                    description: item.description || item.desc || "",
                    province: item.province || "",
                    city: item.city || "",
@@ -5039,6 +5270,9 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
                 if (!ch.city && item.city) { ch.city = item.city; updated = true; }
                 if (qtfmIdFromItem && !ch.qingtingId) { ch.qingtingId = String(qtfmIdFromItem).trim(); updated = true; }
                 if (rcnIdFromItem && !ch.radioCnId) { ch.radioCnId = String(rcnIdFromItem).trim(); updated = true; }
+                if (ximalayaIdFromItem && !ch.ximalayaId) { ch.ximalayaId = String(ximalayaIdFromItem).trim(); updated = true; }
+                if (cnrIdFromItem && !ch.cnrId) { ch.cnrId = String(cnrIdFromItem).trim(); updated = true; }
+                if (aggregatorIdFromItem && !ch.aggregatorSourceId) { ch.aggregatorSourceId = String(aggregatorIdFromItem).trim(); updated = true; }
                 if (updated) updatedChannelsCount++;
              }
 
@@ -5078,14 +5312,35 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
 
              const radioCnIdFromRow = (
                row['radio_cn_id'] || row['radioCnId'] || row['broadcast_id'] || row['broadcastId'] ||
-               row['channel_id'] || row['channelId'] || row['云听ID'] || row['广播ID'] ||
+               row['channel_id'] || row['channelId'] || row['云听ID'] || row['云听_ID'] || row['广播ID'] ||
                (isRadioCnFile ? (row['电台ID'] || row['频道ID'] || row['id'] || row['ID']) : '') || ''
              ).trim();
 
              const qtfmIdFromRow = (
-               row['qingtingId'] || row['qingting_id'] ||
+               row['qingtingId'] || row['qingting_id'] || row['蜻蜓FM_ID'] || row['蜻蜓FMID'] || row['蜻蜓ID'] ||
                (!isRadioCnFile ? (row['电台ID'] || row['电台id'] || row['电台Id'] || row['radioId'] || row['stationId']) : '') || ''
              ).trim();
+
+             const ximalayaIdFromRow = (
+               row['ximalayaId'] || row['ximalaya_id'] || row['喜马拉雅_ID'] || row['喜马拉雅ID'] || row['喜马拉雅'] || ''
+             ).trim();
+
+             const cnrIdFromRow = (
+               row['cnrId'] || row['cnr_id'] || row['央广网_ID'] || row['央广网ID'] || row['央广网'] || ''
+             ).trim();
+
+             const aggregatorIdFromRow = (
+               row['aggregatorSourceId'] || row['aggregator_source_id'] || row['聚合源ID'] || row['聚合源_ID'] || ''
+             ).trim();
+
+             const primaryStreamFromRow = (
+               row['主直播流地址'] || row['primaryStreamUrl'] || row['primary_stream_url'] || ''
+             ).trim();
+
+             const aliasFromRow = (
+               row['别名'] || row['alias'] || row['aliases'] || ''
+             ).trim();
+
 
              const logo = (
                row['台标'] || row['封面图'] || row['图标'] || row['封面'] ||
@@ -5124,19 +5379,31 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
                row['epgId'] || row['epg_id'] || row['EPG'] || row['epg'] || row['节目单ID'] || ''
              ).trim();
 
-             let ch = getChannelByName(name, radioCnIdFromRow, qtfmIdFromRow);
+             const aliasIds = {
+               ximalayaId: ximalayaIdFromRow,
+               cnrId: cnrIdFromRow,
+               aggregatorSourceId: aggregatorIdFromRow
+             };
+
+             let ch = getChannelByName(name, radioCnIdFromRow, qtfmIdFromRow, aliasIds);
              if (!ch) {
                 if (!autoCreateChannel) return;
+                const rowAliases = aliasFromRow
+                  ? aliasFromRow.split(/[,;，；、|]+/).map((s: string) => s.trim()).filter(Boolean)
+                  : [];
                 ch = {
                    id: "ch_" + Math.random().toString(36).substring(2, 10),
                    name: name,
                    logo: logo,
                    tagIds: [],
                    groupIds: [],
-                   alias: [name],
+                   alias: Array.from(new Set([name, ...rowAliases])),
                    epgId: epgId || generateDefaultEpgId(name),
                    qingtingId: (isQingtingFile || qtfmIdFromRow) ? String(qtfmIdFromRow || "").trim() : "",
                    radioCnId: radioCnIdFromRow ? String(radioCnIdFromRow).trim() : "",
+                   ximalayaId: ximalayaIdFromRow ? String(ximalayaIdFromRow).trim() : "",
+                   cnrId: cnrIdFromRow ? String(cnrIdFromRow).trim() : "",
+                   aggregatorSourceId: aggregatorIdFromRow ? String(aggregatorIdFromRow).trim() : "",
                    description: description,
                    province: province,
                    city: city,
@@ -5189,6 +5456,15 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
                 if (!ch.category && category) { ch.category = category; updated = true; }
                 if (!ch.qingtingId && qtfmIdFromRow) { ch.qingtingId = String(qtfmIdFromRow).trim(); updated = true; }
                 if (!ch.radioCnId && radioCnIdFromRow) { ch.radioCnId = String(radioCnIdFromRow).trim(); updated = true; }
+                if (!ch.ximalayaId && ximalayaIdFromRow) { ch.ximalayaId = String(ximalayaIdFromRow).trim(); updated = true; }
+                if (!ch.cnrId && cnrIdFromRow) { ch.cnrId = String(cnrIdFromRow).trim(); updated = true; }
+                if (!ch.aggregatorSourceId && aggregatorIdFromRow) { ch.aggregatorSourceId = String(aggregatorIdFromRow).trim(); updated = true; }
+                if (aliasFromRow) {
+                  const rowAliases = aliasFromRow.split(/[,;，；、|]+/).map((s: string) => s.trim()).filter(Boolean);
+                  for (const a of rowAliases) {
+                    if (!ch.alias.includes(a)) { ch.alias.push(a); updated = true; }
+                  }
+                }
                 
                 // Also ensure standard province tag is linked
                 if (stdProv) {
@@ -5210,6 +5486,10 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
 
              // Extract live stream URL(s) using robust regular expression matcher
              const candidateUrls = extractStreamUrlsWithRegex(row, isQingtingFile, isRadioCnFile);
+             // 若 CSV 已提供主直播流地址但正则未命中，则回退使用该字段
+             if (candidateUrls.length === 0 && primaryStreamFromRow) {
+               candidateUrls.push(primaryStreamFromRow);
+             }
 
              candidateUrls.forEach((u) => {
                if (!ch.sources.some((s: any) => s.url === u)) {
