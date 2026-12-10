@@ -7580,7 +7580,22 @@ ${JSON.stringify(scoredList.map(c => ({ epgId: c.epgId, names: c.displayNames, s
   // Build Vite Middleware Setup
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        // 数据库/备份/日志文件不属于前端模块，写入时不能让 Vite 触发整页重载
+        // （导入数据会频繁写 data/*.db，之前会把页面刷新掉并回到默认的「概览」页）
+        watch: {
+          ignored: [
+            "**/data/**",
+            "**/backups/**",
+            "**/*.db",
+            "**/*.db-wal",
+            "**/*.db-shm",
+            "**/*.log",
+            "**/dist/**"
+          ]
+        }
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);
