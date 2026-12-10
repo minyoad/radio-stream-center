@@ -1135,6 +1135,12 @@ export default function App() {
         setOpenrouterModelInput(settingsData.openrouterModel || "google/gemini-2.5-flash:free");
         
         setAutoCreateChannel(settingsData.autoCreateChannel !== false);
+        if (Array.isArray(settingsData.streamUrlMatchRules)) {
+          setStreamUrlRulesDraft(JSON.stringify(settingsData.streamUrlMatchRules, null, 2));
+        }
+        if (Array.isArray(settingsData.defaultStreamUrlMatchRules)) {
+          setDefaultStreamUrlRules(settingsData.defaultStreamUrlMatchRules);
+        }
       }
       await fetchEpgSourcesInternal();
     } catch (err) {
@@ -1411,6 +1417,48 @@ export default function App() {
     }
   };
 
+  // ==================== 直播源 URL → 平台 ID 匹配规则 ====================
+  const [streamUrlRulesDraft, setStreamUrlRulesDraft] = useState<string>("");
+  const [defaultStreamUrlRules, setDefaultStreamUrlRules] = useState<any[]>([]);
+  const [isSavingStreamUrlRules, setIsSavingStreamUrlRules] = useState(false);
+
+  const handleSaveStreamUrlRules = async () => {
+    setIsSavingStreamUrlRules(true);
+    try {
+      let parsed: any;
+      try {
+        parsed = JSON.parse(streamUrlRulesDraft);
+      } catch (err: any) {
+        showFeedback("error", "规则不是合法 JSON：" + err.message);
+        return;
+      }
+      const res = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ streamUrlMatchRules: parsed })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showFeedback("error", data.error || "保存直播源匹配规则失败");
+        return;
+      }
+      if (Array.isArray(data.streamUrlMatchRules)) {
+        setStreamUrlRulesDraft(JSON.stringify(data.streamUrlMatchRules, null, 2));
+      }
+      showFeedback("success", "直播源匹配规则已保存");
+    } catch {
+      showFeedback("error", "网络异常，保存规则失败");
+    } finally {
+      setIsSavingStreamUrlRules(false);
+    }
+  };
+
+  const handleResetStreamUrlRules = () => {
+    if (defaultStreamUrlRules.length === 0) return;
+    setStreamUrlRulesDraft(JSON.stringify(defaultStreamUrlRules, null, 2));
+    showFeedback("info", "已恢复默认规则，点击保存后生效");
+  };
+
   const handleToggleAutoCreateChannel = async (val: boolean) => {
     try {
       const res = await fetch("/api/settings", {
@@ -1598,6 +1646,75 @@ export default function App() {
 
 
   
+  // ==================== IMPORT PROGRESS ====================
+  // 导入进度状态（服务端按 jobId 上报，前端 400ms 轮询）
+  const [importProgress, setImportProgress] = useState<{
+    filename: string;
+    phase: "parsing" | "importing" | "finalizing" | "done" | "error";
+    total: number;
+    processed: number;
+    percent: number;
+    elapsed: number;
+    channels: number;
+    sources: number;
+  } | null>(null);
+
+  const runImportWithProgress = async (payload: { content: string; format: string; filename: string }) => {
+    const jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const startedAt = Date.now();
+    setImportProgress({
+      filename: payload.filename,
+      phase: "parsing",
+      total: 0,
+      processed: 0,
+      percent: 2,
+      elapsed: 0,
+      channels: 0,
+      sources: 0
+    });
+
+    let polling = true;
+    const pollLoop = (async () => {
+      while (polling) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        if (!polling) break;
+        try {
+          const pollRes = await fetch(`/api/import/progress/${jobId}`);
+          const p = await pollRes.json();
+          if (!polling) break;
+          if (p?.found) {
+            const rawPercent = p.total > 0 ? Math.round((p.processed / p.total) * 100) : 5;
+            setImportProgress({
+              filename: p.filename || payload.filename,
+              phase: p.phase,
+              total: p.total || 0,
+              processed: p.processed || 0,
+              percent: p.phase === "done" ? 100 : Math.max(2, Math.min(99, rawPercent)),
+              elapsed: Math.round((Date.now() - startedAt) / 1000),
+              channels: p.channels || 0,
+              sources: p.sources || 0
+            });
+          }
+        } catch {
+          // 轮询失败忽略，避免打断导入主流程
+        }
+      }
+    })();
+
+    try {
+      const res = await fetch("/api/import/csv-json", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...payload, jobId })
+      });
+      return await res.json();
+    } finally {
+      polling = false;
+      setImportProgress(null);
+      void pollLoop;
+    }
+  };
+
   const handleBulkDataImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -1618,16 +1735,11 @@ export default function App() {
         async () => {
           showFeedback("info", "开始上传解析...");
           try {
-            const res = await fetch("/api/import/csv-json", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                 content,
-                 format: isCsv ? "csv" : "json",
-                 filename: file.name
-              })
+            const result = await runImportWithProgress({
+              content,
+              format: isCsv ? "csv" : "json",
+              filename: file.name
             });
-            const result = await res.json();
             if (result.error) {
               showFeedback("error", "导入失败: " + result.error);
             } else {
@@ -1661,16 +1773,11 @@ export default function App() {
         async () => {
           showFeedback("info", "正在通过正则解析并导入 Radio CN 数据与播放源...");
           try {
-            const res = await fetch("/api/import/csv-json", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                content,
-                format: "csv",
-                filename: file.name
-              })
+            const result = await runImportWithProgress({
+              content,
+              format: "csv",
+              filename: file.name
             });
-            const result = await res.json();
             if (result.error) {
               showFeedback("error", "导入失败: " + result.error);
             } else {
@@ -1720,12 +1827,7 @@ export default function App() {
         async () => {
           showFeedback("info", "正在导入并合并...");
           try {
-            const res = await fetch("/api/import/csv-json", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ content: text, format, filename: file.name })
-            });
-            const result = await res.json();
+            const result = await runImportWithProgress({ content: text, format, filename: file.name });
             if (result.error) {
               showFeedback("error", "导入失败: " + result.error);
             } else {
@@ -3289,6 +3391,33 @@ export default function App() {
            feedbackMsg.type === "error" ? <XCircle className="w-5 h-5 text-rose-600 flex-shrink-0" /> : 
            <AlertCircle className="w-5 h-5 text-blue-600 flex-shrink-0" />}
           <p className="text-xs font-semibold">{feedbackMsg.text}</p>
+        </div>
+      )}
+
+      {/* 导入进度浮层：避免大数据导入时误以为卡死 */}
+      {importProgress && (
+        <div className="fixed bottom-6 right-6 z-[60] w-[320px] bg-white rounded-2xl border border-slate-200 shadow-2xl p-4 animate-slide-in" id="import_progress_card">
+          <div className="flex items-center gap-2">
+            <RefreshCw className="w-4 h-4 text-indigo-600 animate-spin flex-shrink-0" />
+            <p className="text-xs font-bold text-slate-800 truncate" title={importProgress.filename}>{importProgress.filename}</p>
+          </div>
+          <p className="text-[10px] text-slate-500 mt-1.5">
+            {importProgress.phase === "parsing" ? "正在解析文件…" :
+             importProgress.phase === "importing" ? "正在写入频道与线路…" :
+             importProgress.phase === "finalizing" ? "正在保存数据库…" :
+             importProgress.phase === "error" ? "导入失败" : "整理数据…"}
+            <span className="ml-1 text-slate-400">· 已用时 {importProgress.elapsed}s</span>
+          </p>
+          <div className="h-1.5 bg-slate-100 rounded-full mt-2 overflow-hidden">
+            <div className="h-full bg-indigo-600 rounded-full transition-all duration-300" style={{ width: `${importProgress.percent}%` }} />
+          </div>
+          <div className="flex justify-between items-center mt-1.5 text-[10px] font-mono text-slate-400">
+            <span>{importProgress.processed}/{importProgress.total || "?"} 行</span>
+            <span className="text-indigo-600 font-bold">{importProgress.percent}%</span>
+          </div>
+          {(importProgress.channels > 0 || importProgress.sources > 0) && (
+            <p className="text-[10px] text-slate-500 mt-1 truncate">已新增频道 {importProgress.channels} · 新增线路 {importProgress.sources}</p>
+          )}
         </div>
       )}
 
@@ -5326,6 +5455,53 @@ export default function App() {
                       />
                     </button>
                   </div>
+                </div>
+              </div>
+
+              {/* 导入匹配：直播源 URL → 平台 ID */}
+              <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4 animate-fade-in" id="stream_url_match_rules_card">
+                <div className="flex items-center gap-3">
+                  <div className="p-2 bg-teal-50 text-teal-600 rounded-xl">
+                    <Wand2 className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-slate-800 text-sm">导入匹配：直播源 URL → 平台 ID</h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      名称/别名都匹配不到时，会从直播源 URL 解析出平台 ID 反查电台；命中后把本次导入的电台名称并入该电台的别名
+                    </p>
+                  </div>
+                </div>
+
+                <div className="bg-slate-50 border border-slate-100 rounded-xl p-3 text-[11px] text-slate-500 leading-relaxed">
+                  规则字段：<code className="text-indigo-600">platform</code>（qingtingId / radioCnId / ximalayaId / cnrId）、
+                  <code className="text-indigo-600">pattern</code>（正则，第 1 个捕获组为 ID 数字）、
+                  <code className="text-indigo-600">matchMode</code>（exact 精确匹配 / suffix 数字后缀候补）、
+                  <code className="text-indigo-600">enabled</code>（是否启用）。
+                </div>
+
+                <textarea
+                  value={streamUrlRulesDraft}
+                  onChange={(e) => setStreamUrlRulesDraft(e.target.value)}
+                  spellCheck={false}
+                  rows={10}
+                  className="w-full text-[11px] font-mono p-3 border border-slate-200 rounded-xl bg-slate-50 focus:border-indigo-500 focus:outline-none text-slate-800 leading-relaxed"
+                  placeholder='[{"platform":"qingtingId","label":"蜻蜓FM","enabled":true,"pattern":"qingting\\.fm/(?:live/)?(\\d+)","matchMode":"exact"}]'
+                />
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={handleSaveStreamUrlRules}
+                    disabled={isSavingStreamUrlRules}
+                    className="bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 text-white text-xs font-bold px-4 py-2 rounded-xl transition cursor-pointer"
+                  >
+                    {isSavingStreamUrlRules ? "保存中..." : "保存规则"}
+                  </button>
+                  <button
+                    onClick={handleResetStreamUrlRules}
+                    className="bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold px-4 py-2 rounded-xl transition cursor-pointer"
+                  >
+                    恢复默认
+                  </button>
                 </div>
               </div>
 
