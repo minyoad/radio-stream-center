@@ -5403,6 +5403,16 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
         return changed;
       };
 
+      // 直播源 URL → 频道 索引：同一 URL 全系统只保留一份，避免重复导入
+      const sourceUrlIndex = new Map<string, Channel>();
+      const registerSourceUrl = (ch: Channel) => {
+        for (const src of (ch.sources || [])) {
+          const u = src && typeof src.url === "string" ? src.url.trim() : "";
+          if (u && !sourceUrlIndex.has(u)) sourceUrlIndex.set(u, ch);
+        }
+      };
+      channels.forEach(registerSourceUrl);
+
       // 分批让步于事件循环，保证前端轮询能实时拿到进度
       const maybeYield = async () => {
         if (processedRows % 25 === 0) {
@@ -5530,11 +5540,21 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
 
              for (const url of candidateUrls) {
                if (url && !ch.sources.some((s: any) => s.url === url)) {
+                 const urlKey = String(url).trim();
+                 const urlOwner = sourceUrlIndex.get(urlKey);
+                 if (urlOwner && urlOwner.id !== ch.id) {
+                   // 该直播源已归属其他电台：不重复导入，只把本次名称并入其别名
+                   if (name && normalizeChannelName(name) !== normalizeChannelName(urlOwner.name) && !urlOwner.alias.includes(name)) {
+                     urlOwner.alias.push(name);
+                   }
+                   continue;
+                 }
                  ch.sources.push({
                    id: "src_" + Math.random().toString(36).substring(2, 10),
                    url: url,
                    status: "unknown" as "unknown"
                  });
+                 if (!sourceUrlIndex.has(urlKey)) sourceUrlIndex.set(urlKey, ch);
                  importedSourcesCount++;
                  }
                  }
@@ -5750,12 +5770,22 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
              // candidateUrls 已在上方（匹配阶段）解析，这里直接写入线路
              candidateUrls.forEach((u) => {
                if (!ch.sources.some((s: any) => s.url === u)) {
+                 const urlKey = String(u).trim();
+                 const urlOwner = sourceUrlIndex.get(urlKey);
+                 if (urlOwner && urlOwner.id !== ch.id) {
+                   // 该直播源已归属其他电台：不重复导入，只把本次名称并入其别名
+                   if (name && normalizeChannelName(name) !== normalizeChannelName(urlOwner.name) && !urlOwner.alias.includes(name)) {
+                     urlOwner.alias.push(name);
+                   }
+                   return;
+                 }
                  ch.sources.push({
                    id: "src_" + Math.random().toString(36).substring(2, 10),
                    url: u,
                    province: stdProv || "",
                    status: "unknown" as "unknown"
                  });
+                 if (!sourceUrlIndex.has(urlKey)) sourceUrlIndex.set(urlKey, ch);
                  importedSourcesCount++;
                  }
                  });
@@ -5844,6 +5874,16 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
         return changed;
       };
 
+      // 直播源 URL → 频道 索引：同一 URL 全系统只保留一份，避免重复导入
+      const sourceUrlIndex = new Map<string, Channel>();
+      const registerSourceUrl = (ch: Channel) => {
+        for (const src of (ch.sources || [])) {
+          const u = src && typeof src.url === "string" ? src.url.trim() : "";
+          if (u && !sourceUrlIndex.has(u)) sourceUrlIndex.set(u, ch);
+        }
+      };
+      channels.forEach(registerSourceUrl);
+
       if (isM3u) {
         const lines = content.split(/\r?\n/);
         let currentInfo: any = null;
@@ -5871,6 +5911,18 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
             };
           } else if (line && !line.startsWith("#") && currentInfo) {
             const url = line;
+
+            // 相同直播源不重复导入：该 URL 已被系统中电台收录时，只把本次名称并入其别名
+            const urlKey = url.trim();
+            const urlOwner = sourceUrlIndex.get(urlKey);
+            if (urlOwner) {
+              const importedName = currentInfo && currentInfo.name;
+              if (importedName && normalizeChannelName(importedName) !== normalizeChannelName(urlOwner.name) && !urlOwner.alias.includes(importedName)) {
+                urlOwner.alias.push(importedName);
+              }
+              currentInfo = null;
+              continue;
+            }
             
 
             // Resolve categories
@@ -5957,9 +6009,14 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
 
             }
 
-            // 命中（或新建）后补写平台 ID，并登记索引供本批次后续行反查
+            // 命中（或新建）后补写平台 ID / 别名，并登记索引供本批次后续行反查
             applyUrlPlatformIds(channel, urlIdCandidates);
             registerPlatformId(channel);
+            sourceUrlIndex.set(urlKey, channel);
+            // 名称与系统内电台不一致时，并入该电台别名
+            if (currentInfo && currentInfo.name && normalizeChannelName(currentInfo.name) !== normalizeChannelName(channel.name) && !channel.alias.includes(currentInfo.name)) {
+              channel.alias.push(currentInfo.name);
+            }
 
             if (!channel.sources.some((s) => s.url === url)) {
               channel.sources.push({
@@ -5989,7 +6046,17 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
             const nameWithSpecs = parts[0].trim();
             const url = parts[1].trim();
 
-            
+            // 相同直播源不重复导入：该 URL 已被系统中电台收录时，只把本次名称并入其别名
+            const urlKey = url.trim();
+            const urlOwner = sourceUrlIndex.get(urlKey);
+            if (urlOwner) {
+              const importedName = nameWithSpecs.split("#")[0].trim();
+              if (importedName && normalizeChannelName(importedName) !== normalizeChannelName(urlOwner.name) && !urlOwner.alias.includes(importedName)) {
+                urlOwner.alias.push(importedName);
+              }
+              continue;
+            }
+
             let name = nameWithSpecs.split("#")[0].trim();
             name = stripBitrateAndResolution(name);
 
@@ -6068,9 +6135,14 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
             }
                       }
 
-          // 命中（或新建）后补写平台 ID，并登记索引供本批次后续行反查
+          // 命中（或新建）后补写平台 ID / 别名，并登记索引供本批次后续行反查
           applyUrlPlatformIds(channel, urlIdCandidates);
           registerPlatformId(channel);
+          sourceUrlIndex.set(urlKey, channel);
+          // 名称与系统内电台不一致时，并入该电台别名
+          if (name && normalizeChannelName(name) !== normalizeChannelName(channel.name) && !channel.alias.includes(name)) {
+            channel.alias.push(name);
+          }
 
           const existingSrc = channel.sources.find((s) => s.url === url);
           if (!existingSrc) {
