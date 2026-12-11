@@ -5807,6 +5807,43 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
       let importedChannelsCount = 0;
       let importedSourcesCount = 0;
 
+      // 平台 ID → 频道 索引：用直播源 URL 解析出的平台 ID 反查电台
+      // （与 /api/import/csv-json 保持一致，支持蜻蜓 https://lhttp.qingting.fm/live/20500041/64k.mp3 这类纯 URL 识别）
+      const platformIdIndex = new Map<string, Channel>();
+      const registerPlatformId = (ch: Channel) => {
+        for (const field of ["qingtingId", "radioCnId", "ximalayaId", "cnrId"] as const) {
+          const value = (ch as any)[field];
+          if (value && String(value).trim()) {
+            platformIdIndex.set(`${field}:${String(value).trim()}`, ch);
+          }
+        }
+      };
+      channels.forEach(registerPlatformId);
+      const findChannelByUrlPlatformIds = (candidates: Map<string, Set<string>>) => {
+        for (const [platform, ids] of candidates) {
+          for (const id of ids) {
+            const hit = platformIdIndex.get(`${platform}:${id}`);
+            if (hit) return { channel: hit, platform: platform as "qingtingId" | "radioCnId" | "ximalayaId" | "cnrId", id };
+          }
+        }
+        return null;
+      };
+      // 已有的频道补齐平台 ID
+      const applyUrlPlatformIds = (ch: Channel, candidates: Map<string, Set<string>>) => {
+        let changed = false;
+        for (const [platform, ids] of candidates) {
+          const field = platform as "qingtingId" | "radioCnId" | "ximalayaId" | "cnrId";
+          const current = (ch as any)[field];
+          if (current && String(current).trim()) continue;
+          const first = ids.values().next().value;
+          if (first) {
+            (ch as any)[field] = first;
+            changed = true;
+          }
+        }
+        return changed;
+      };
+
       if (isM3u) {
         const lines = content.split(/\r?\n/);
         let currentInfo: any = null;
@@ -5860,12 +5897,26 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
             const stdInfo = findAliasTemplate(currentInfo.name);
             const lookupName = stdInfo ? stdInfo.templateName : currentInfo.name;
 
+            // 直播源 URL → 平台 ID 候选（如 https://lhttp.qingting.fm/live/20500041/64k.mp3 → 20500041）
+            const urlIdCandidates = extractPlatformIdCandidates([url]);
+
             let channel = channels.find(
               (c) =>
                 normalizeChannelName(c.name) === normalizeChannelName(lookupName) ||
                 c.alias.some((a: string) => normalizeChannelName(a) === normalizeChannelName(lookupName)) ||
                 (stdInfo && stdInfo.aliases.some(a => normalizeChannelName(c.name) === normalizeChannelName(a) || c.alias.some(ca => normalizeChannelName(ca) === normalizeChannelName(a))))
             );
+
+            // 名称/别名匹配不上时，用 URL 里的平台 ID 反查已有电台
+            if (!channel) {
+              const urlHit = findChannelByUrlPlatformIds(urlIdCandidates);
+              if (urlHit) {
+                channel = urlHit.channel;
+                if (!(channel as any)[urlHit.platform]) {
+                  (channel as any)[urlHit.platform] = urlHit.id;
+                }
+              }
+            }
 
             if (!channel) {
               if (!autoCreateChannel) {
@@ -5905,6 +5956,10 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
             }
 
             }
+
+            // 命中（或新建）后补写平台 ID，并登记索引供本批次后续行反查
+            applyUrlPlatformIds(channel, urlIdCandidates);
+            registerPlatformId(channel);
 
             if (!channel.sources.some((s) => s.url === url)) {
               channel.sources.push({
@@ -5962,12 +6017,26 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
             const stdInfo = findAliasTemplate(name);
             const lookupName = stdInfo ? stdInfo.templateName : name;
 
+            // 直播源 URL → 平台 ID 候选（如 https://lhttp.qingting.fm/live/20500041/64k.mp3 → 20500041）
+            const urlIdCandidates = extractPlatformIdCandidates([url]);
+
             let channel = channels.find(
               (c) =>
                 normalizeChannelName(c.name) === normalizeChannelName(lookupName) ||
                 c.alias.some((a: string) => normalizeChannelName(a) === normalizeChannelName(lookupName)) ||
                 (stdInfo && stdInfo.aliases.some(a => normalizeChannelName(c.name) === normalizeChannelName(a) || c.alias.some(ca => normalizeChannelName(ca) === normalizeChannelName(a))))
             );
+
+            // 名称/别名匹配不上时，用 URL 里的平台 ID 反查已有电台
+            if (!channel) {
+              const urlHit = findChannelByUrlPlatformIds(urlIdCandidates);
+              if (urlHit) {
+                channel = urlHit.channel;
+                if (!(channel as any)[urlHit.platform]) {
+                  (channel as any)[urlHit.platform] = urlHit.id;
+                }
+              }
+            }
 
             if (!channel) {
               if (!autoCreateChannel) continue;
@@ -5998,6 +6067,11 @@ ${qtfmMatch ? `本地电台库先验参考信息:\n${JSON.stringify({ name: qtfm
               });
             }
                       }
+
+          // 命中（或新建）后补写平台 ID，并登记索引供本批次后续行反查
+          applyUrlPlatformIds(channel, urlIdCandidates);
+          registerPlatformId(channel);
+
           const existingSrc = channel.sources.find((s) => s.url === url);
           if (!existingSrc) {
             channel.sources.push({
